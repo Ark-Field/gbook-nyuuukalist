@@ -1,4 +1,4 @@
-arrival_app_code = '''import re
+import re
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, date
@@ -118,10 +118,6 @@ def _resolve_year_for_month(month: int, ref_date: date | None = None) -> int:
 
 
 def parse_short_date(val, ref_date: date | None = None) -> tuple[date | None, str | None]:
-    """
-    短縮数字（1126, 125）やスラッシュ区切り（11/26, 2026/11/26）を date 型へ変換する。
-    空欄の場合は (None, None) を返す。
-    """
     if val is None:
         return None, None
     if isinstance(val, datetime):
@@ -210,9 +206,6 @@ def qty_to_api_str(val) -> str:
 # 5. @pocket API 取得・更新関数
 # ==========================================
 def fetch_arrival_records(start_date=None, end_date=None, customer_filter="", date_field="field-46"):
-    """
-    1000件制限を回避するため、日付範囲・得意先クエリでピンポイント取得する。
-    """
     url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
     headers = {"X-At-Pocket-API-Key": POCKET_API_KEY, "Accept": "application/json"}
 
@@ -273,7 +266,6 @@ def fetch_arrival_records(start_date=None, end_date=None, customer_filter="", da
     except Exception as e:
         st.error(f"🚨 通信例外エラー: {e}")
 
-    # クライアント側でも得意先名部分一致＆日付範囲を再確認
     filtered = []
     s_str = start_date.strftime("%Y-%m-%d") if start_date else ""
     e_str = end_date.strftime("%Y-%m-%d") if end_date else ""
@@ -322,10 +314,6 @@ def update_pocket_record(record_id: str, update_record_dict: dict) -> tuple[bool
 # 6. 明細フラット化（台割 field-42）＆ 差分保存ロジック
 # ==========================================
 def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> pd.DataFrame:
-    """
-    レコードごとに台割明細（field-42）を展開する。
-    only_empty_arrival=True のときは、搬入日（field-42_7）が空の明細行のみ抽出する。
-    """
     rows = []
     for r_idx, rec in enumerate(records):
         rec_id = clean_val(rec.get("_recordId", ""))
@@ -367,13 +355,11 @@ def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> 
             nyuka_suu = format_qty_display(s_rec.get("field-42_14", ""))
             gaichusaki = clean_val(s_rec.get("field-42_6", ""))
 
-            # 全くの空明細行はスキップ
             if not any([s_rec.get("field-42_2"), s_rec.get("field-42_3"), s_rec.get("field-42_4"),
                         s_rec.get("field-42_6"), s_rec.get("field-42_12"), s_rec.get("field-42_7"),
                         s_rec.get("field-42_14")]):
                 continue
 
-            # 搬入日が空の明細行のみ抽出（切り替え可能）
             if only_empty_arrival and hannyu_bi != "":
                 continue
 
@@ -401,18 +387,13 @@ def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> 
 
 
 def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
-    """
-    編集された明細行をもとに、変更があった親レコード（field-42）だけを @pocket API へ PUT 更新する。
-    既存の全サブテーブル行・Idを保持したまま対象行の field-42_12 / field-42_7 / field-42_14 を書き換える。
-    """
     base_df = st.session_state.get("arrival_df_baseline", pd.DataFrame())
     if base_df.empty or edited_df.empty:
         st.info("ℹ️ 保存対象の変更はありません。")
         return
 
-    # まず全行の日付・入荷数バリデーション
     validation_errors = []
-    parsed_edits = {}  # row_key -> {"nyuka_yotei": date|None, "hannyu_bi": date|None, "nyuka_suu": str}
+    parsed_edits = {}
 
     for _, erow in edited_df.iterrows():
         rkey = erow["_row_key"]
@@ -444,9 +425,8 @@ def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
             st.warning(f"⚠️ {ve}")
         return
 
-    # ベース行と編集行の差分抽出
     base_map = {row["_row_key"]: row for _, row in base_df.iterrows()}
-    changed_by_record = {}  # _recordId -> list of changed row info
+    changed_by_record = {}
 
     for _, erow in edited_df.iterrows():
         rkey = erow["_row_key"]
@@ -475,7 +455,6 @@ def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
         st.info("ℹ️ 変更された明細行はありません。")
         return
 
-    # 元レコードマップ作成
     rec_map = {clean_val(r.get("_recordId", "")): r for r in raw_records if clean_val(r.get("_recordId", ""))}
 
     success_rec_count = 0
@@ -493,7 +472,6 @@ def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
             if not isinstance(orig_sub_42, list):
                 orig_sub_42 = []
 
-            # sub_idx / sub_id で対象行を特定できるよう辞書化
             by_idx = {c["sub_idx"]: c["edit"] for c in row_changes if c["sub_idx"] >= 0}
             by_sid = {c["sub_id"]: c["edit"] for c in row_changes if c["sub_id"]}
 
@@ -532,14 +510,12 @@ def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
             if ok:
                 success_rec_count += 1
                 success_row_count += len(row_changes)
-                # 元メモリ上の field-42 も最新化
                 orig_rec["field-42"] = new_sub_42
             else:
                 error_msgs.append(f"受注 {clean_val(orig_rec.get('field-2', ''))} (ID:{rec_id}): {msg}")
 
     if success_rec_count > 0:
         st.success(f"✨ {success_rec_count} 受注（{success_row_count} 明細行）を @pocket へ保存しました！")
-        # ベースラインを更新
         new_base = edited_df.copy()
         for idx, erow in new_base.iterrows():
             pe = parsed_edits.get(erow["_row_key"])
@@ -717,9 +693,3 @@ if len(curr_df) > 0:
         )
 else:
     st.info("ℹ️ 条件に一致する入荷対象明細はありません。サイドバーの検索条件や「搬入日が空の明細のみ表示」を切り替えてお試しください。")
-'''
-
-with open("arrival_list_app.py", "w", encoding="utf-8") as f:
-    f.write(arrival_app_code)
-
-print("Generated arrival_list_app.py successfully.")
