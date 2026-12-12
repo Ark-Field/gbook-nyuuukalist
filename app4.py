@@ -367,10 +367,10 @@ def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> 
             nyuka_yotei = format_mmdd(s_rec.get("field-42_12", ""))
             hannyu_bi = format_mmdd(s_rec.get("field-42_7", ""))
             nyuka_suu = format_qty_display(s_rec.get("field-42_14", ""))
-            gaichusaki = clean_val(s_rec.get("field-42_6", ""))
+            gaichusaki = clean_val(s_rec.get("field-42_10", ""))
 
             if not any([s_rec.get("field-42_2"), s_rec.get("field-42_3"), s_rec.get("field-42_4"),
-                        s_rec.get("field-42_6"), s_rec.get("field-42_12"), s_rec.get("field-42_7"),
+                        s_rec.get("field-42_10"), s_rec.get("field-42_12"), s_rec.get("field-42_7"),
                         s_rec.get("field-42_14")]):
                 continue
 
