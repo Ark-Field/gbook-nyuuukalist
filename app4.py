@@ -202,6 +202,15 @@ def qty_to_api_str(val) -> str:
     return s
 
 
+def _noki_sort_key(rec: dict) -> tuple[int, str, str]:
+    raw = clean_val(rec.get("field-46", ""))
+    d, _ = parse_short_date(raw)
+    order_no = clean_val(rec.get("field-2", ""))
+    if d:
+        return (0, d.strftime("%Y-%m-%d"), order_no)
+    return (1, "9999-12-31", order_no)
+
+
 # ==========================================
 # 5. @pocket API 取得・更新関数
 # ==========================================
@@ -285,6 +294,7 @@ def fetch_arrival_records(start_date=None, end_date=None, customer_filter="", da
 
         filtered.append(r)
 
+    filtered.sort(key=_noki_sort_key)
     return filtered
 
 
@@ -314,13 +324,17 @@ def update_pocket_record(record_id: str, update_record_dict: dict) -> tuple[bool
 # 6. 明細フラット化（台割 field-42）＆ 差分保存ロジック
 # ==========================================
 def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> pd.DataFrame:
+    sorted_records = sorted(records, key=_noki_sort_key)
     rows = []
-    for r_idx, rec in enumerate(records):
+
+    for r_idx, rec in enumerate(sorted_records):
         rec_id = clean_val(rec.get("_recordId", ""))
         detail_url = (
             f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{rec_id}/detail"
             if rec_id else f"{POCKET_BASE_URL}/apps/{APP_ID}/"
         )
+        noki_sort_str = _noki_sort_key(rec)[1]
+        noki_mmdd = format_mmdd(rec.get("field-46", ""))
         order_no = clean_val(rec.get("field-2", ""))
         customer = clean_val(rec.get("field-11", ""))
         t1 = clean_val(rec.get("field-16", ""))
@@ -369,7 +383,9 @@ def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> 
                 "_recordId": rec_id,
                 "_sub_idx": s_idx,
                 "_sub_id": sub_id,
+                "_noki_sort": noki_sort_str,
                 "明細": detail_url,
+                "納期": noki_mmdd,
                 "受注番号": order_no,
                 "得意先名": customer,
                 "書名": book_title,
@@ -383,7 +399,10 @@ def build_arrival_rows(records: list[dict], only_empty_arrival: bool = True) -> 
                 "外注先": gaichusaki,
             })
 
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(by=["_noki_sort", "受注番号", "_sub_idx"], ascending=[True, True, True]).reset_index(drop=True)
+    return df
 
 
 def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
@@ -531,9 +550,23 @@ def apply_arrival_diff_save(edited_df: pd.DataFrame, raw_records: list[dict]):
             st.error(f"❌ {em}")
 
 
+def _resolve_date_field(use_range: bool, choice_label: str) -> str:
+    if not use_range:
+        return "field-46"
+    if "入荷予定日" in choice_label:
+        return "field-42_12"
+    if "受注日" in choice_label:
+        return "field-1"
+    return "field-46"
+
+
 # ==========================================
 # 7. サイドバー（得意先絞り込み・期間指定）
 # ==========================================
+today_d = date.today()
+default_s = today_d
+default_e = today_d + timedelta(days=31)
+
 with st.sidebar:
     st.header("🔎 絞り込み検索")
     customer_input = st.text_input(
@@ -543,20 +576,14 @@ with st.sidebar:
         key="cust_filter_input"
     )
 
-    use_date_range = st.checkbox("📅 期間で絞り込む", value=False, key="use_date_range_cb")
+    use_date_range = st.checkbox("📅 期間で絞り込む", value=True, key="use_date_range_cb")
     date_field_choice = st.radio(
         "期間基準項目",
         options=["納期（field-46）", "入荷予定日（field-42_12）", "受注日（field-1）"],
+        index=0,
         disabled=not use_date_range,
         key="date_field_radio"
     )
-
-    today_d = date.today()
-    default_s = date(today_d.year, today_d.month, 1)
-    if today_d.month == 12:
-        default_e = date(today_d.year + 1, 1, 1) - timedelta(days=1)
-    else:
-        default_e = date(today_d.year, today_d.month + 1, 1) - timedelta(days=1)
 
     start_d = st.date_input("開始日", value=default_s, disabled=not use_date_range, key="start_d_inp")
     end_d = st.date_input("終了日", value=default_e, disabled=not use_date_range, key="end_d_inp")
@@ -566,9 +593,19 @@ with st.sidebar:
     search_btn = st.button("🔄 検索・抽出", type="primary", use_container_width=True, key="search_arrival_btn")
 
 if "arrival_raw_records" not in st.session_state:
+    init_s = default_s if use_date_range else None
+    init_e = default_e if use_date_range else None
+    init_field = _resolve_date_field(use_date_range, date_field_choice)
+
     with st.spinner("@pocket から入荷対象レコードを取得中..."):
-        st.session_state["arrival_raw_records"] = fetch_arrival_records()
-        df_init = build_arrival_rows(st.session_state["arrival_raw_records"], only_empty_arrival=only_empty_cb)
+        recs = fetch_arrival_records(
+            start_date=init_s,
+            end_date=init_e,
+            customer_filter=customer_input,
+            date_field=init_field,
+        )
+        st.session_state["arrival_raw_records"] = recs
+        df_init = build_arrival_rows(recs, only_empty_arrival=only_empty_cb)
         st.session_state["arrival_df_baseline"] = df_init.copy()
         st.session_state["arrival_df_current"] = df_init.copy()
 
@@ -576,17 +613,8 @@ if search_btn:
     if use_date_range and start_d > end_d:
         st.error("❌ 開始日は終了日以前の日付を指定してください。")
     else:
-        if not use_date_range:
-            d_field = "field-46"
-            s_arg, e_arg = None, None
-        else:
-            if "入荷予定日" in date_field_choice:
-                d_field = "field-42_12"
-            elif "受注日" in date_field_choice:
-                d_field = "field-1"
-            else:
-                d_field = "field-46"
-            s_arg, e_arg = start_d, end_d
+        d_field = _resolve_date_field(use_date_range, date_field_choice)
+        s_arg, e_arg = (start_d, end_d) if use_date_range else (None, None)
 
         with st.spinner("@pocket から条件に一致するデータを取得中..."):
             recs = fetch_arrival_records(
@@ -605,7 +633,7 @@ if search_btn:
 # 8. メイン画面（入荷リスト編集テーブル ＆ API保存）
 # ==========================================
 st.markdown("### 📥 入荷リスト（台割明細・日付＆入荷数 書込み）")
-st.caption("※「入荷予定日」「搬入日」「入荷数」のみ編集可能です。日付は `1126`・`125`・`11/26` 形式で入力できます。変更された行のみ自動判定してAPI保存します。")
+st.caption("※デフォルトは「納期（field-46）：当日〜31日後・納期順」です。「入荷予定日」「搬入日」「入荷数」のみ編集でき、変更行のみを自動判定してAPI保存します。")
 
 curr_df = st.session_state.get("arrival_df_current", pd.DataFrame())
 
@@ -623,7 +651,9 @@ if len(curr_df) > 0:
         "_recordId",
         "_sub_idx",
         "_sub_id",
+        "_noki_sort",
         "明細",
+        "納期",
         "受注番号",
         "得意先名",
         "書名",
@@ -643,12 +673,14 @@ if len(curr_df) > 0:
         "_recordId": None,
         "_sub_idx": None,
         "_sub_id": None,
+        "_noki_sort": None,
         "明細": st.column_config.LinkColumn(
             "明細",
             help="@ポケットのレコード詳細を開きます",
             display_text="明細へ 🔗",
             width=85,
         ),
+        "納期": st.column_config.TextColumn("納期", disabled=True, width=75),
         "受注番号": st.column_config.TextColumn("受注番号", disabled=True, width=95),
         "得意先名": st.column_config.TextColumn("得意先名", disabled=True, width=150),
         "書名": st.column_config.TextColumn("書名", disabled=True, width=220),
